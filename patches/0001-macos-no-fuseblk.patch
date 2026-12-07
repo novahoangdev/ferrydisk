@@ -1,0 +1,16 @@
+--- a/src/ntfs-3g.c
++++ b/src/ntfs-3g.c
+@@ -4439,7 +4439,12 @@
+ 		goto err_out;
+ 	}
+ 
+-#if !(defined(__sun) && defined (__SVR4))
++/*
++ * fuseblk is a Linux kernel FUSE feature. fuse-t on macOS serves the volume over
++ * NFS from this process, so the device is just a file we read and write. The
++ * caller is given access to the device node by the Ferrydisk helper.
++ */
++#if !(defined(__sun) && defined (__SVR4)) && !defined(__APPLE__)
+ 	/* Always use fuseblk for block devices unless it's surely missing. */
+ 	if (S_ISBLK(sbuf.st_mode) && (fstype != FSTYPE_FUSE))
+ 		ctx->blkdev = TRUE;

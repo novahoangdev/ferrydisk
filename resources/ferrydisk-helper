@@ -1,0 +1,93 @@
+#!/bin/bash
+# SPDX-License-Identifier: GPL-2.0-or-later
+# Copyright (C) 2026 Ferrydisk contributors
+# Ferrydisk privileged helper.
+#
+# Installed root-owned at /usr/local/libexec/ferrydisk/ferrydisk-helper and
+# allowed through /etc/sudoers.d/ferrydisk for the installing user only.
+# It does the few things that need root, and nothing else:
+#
+#   prepare <diskXsY> <mount name>  hand the NTFS partition's device nodes to the
+#                                   calling user and create /Volumes/<mount name>
+#   release <diskXsY>               give the device nodes back to root
+#   cleanup <mount name>            remove /Volumes/<mount name> if it is an
+#                                   empty directory that is not mounted
+#
+# The NTFS driver itself (ntfs-3g) then runs as the normal user, never as root.
+set -euo pipefail
+export PATH=/usr/bin:/bin:/usr/sbin:/sbin
+
+die() { echo "ferrydisk-helper: $*" >&2; exit 1; }
+
+[ "$(id -u)" = 0 ] || die "must run as root"
+CALLER_UID="${SUDO_UID:-}"
+CALLER_GID="${SUDO_GID:-}"
+[[ "$CALLER_UID" =~ ^[0-9]+$ && "$CALLER_UID" != 0 ]] || die "must be called through sudo by a normal user"
+[[ "$CALLER_GID" =~ ^[0-9]+$ ]] || die "bad caller gid"
+
+valid_bsd() { [[ "$1" =~ ^disk[0-9]+s[0-9]+$ ]] || die "bad device name"; }
+
+valid_name() {
+  local n="$1"
+  [ -n "$n" ] || die "empty mount name"
+  [ "${#n}" -le 200 ] || die "mount name too long"
+  [[ "$n" != "." && "$n" != ".." && "$n" != *"/"* && "$n" != .* ]] || die "bad mount name"
+  [[ "$n" != *$'\n'* ]] || die "bad mount name"
+}
+
+is_ntfs() {
+  local fs
+  fs="$(diskutil info -plist "/dev/$1" 2>/dev/null | plutil -extract FilesystemType raw - 2>/dev/null || true)"
+  [ "$fs" = "ntfs" ]
+}
+
+is_mountpoint() {
+  # a directory is a mount point when its device differs from its parent's
+  [ "$(stat -f %d "$1")" != "$(stat -f %d "$(dirname "$1")")" ]
+}
+
+cmd="${1:-}"
+case "$cmd" in
+  prepare)
+    [ $# -eq 3 ] || die "usage: prepare <diskXsY> <mount name>"
+    bsd="$2"; name="$3"
+    valid_bsd "$bsd"; valid_name "$name"
+    is_ntfs "$bsd" || die "/dev/$bsd is not an NTFS partition"
+    [ -b "/dev/$bsd" ] && [ -c "/dev/r$bsd" ] || die "device nodes missing"
+    mp="/Volumes/$name"
+    if [ -e "$mp" ]; then
+      [ -d "$mp" ] && [ ! -L "$mp" ] || die "$mp exists and is not a directory"
+      ! is_mountpoint "$mp" || die "$mp is already in use"
+      [ -z "$(ls -A "$mp")" ] || die "$mp is not empty"
+    else
+      mkdir "$mp"
+    fi
+    chown "$CALLER_UID:$CALLER_GID" "$mp"
+    chmod 755 "$mp"
+    chown "$CALLER_UID" "/dev/$bsd" "/dev/r$bsd"
+    chmod 600 "/dev/$bsd" "/dev/r$bsd"
+    ;;
+  release)
+    [ $# -eq 2 ] || die "usage: release <diskXsY>"
+    bsd="$2"; valid_bsd "$bsd"
+    for node in "/dev/$bsd" "/dev/r$bsd"; do
+      [ -e "$node" ] || continue
+      chown root:operator "$node"
+      chmod 640 "$node"
+    done
+    ;;
+  cleanup)
+    [ $# -eq 2 ] || die "usage: cleanup <mount name>"
+    name="$2"; valid_name "$name"
+    mp="/Volumes/$name"
+    [ -d "$mp" ] && [ ! -L "$mp" ] || exit 0
+    is_mountpoint "$mp" && exit 0
+    rmdir "$mp" 2>/dev/null || true
+    ;;
+  version)
+    echo 1
+    ;;
+  *)
+    die "unknown command"
+    ;;
+esac
