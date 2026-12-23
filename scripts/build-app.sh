@@ -4,10 +4,11 @@
 # Builds "Ferrydisk.app" and "Ferrydisk.dmg" into build/.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VERSION="${VERSION:-1.0.0}"
+VERSION="${VERSION:-1.1.0}"
 B="$ROOT/build"
 APP="$B/Ferrydisk.app"
-[ -x "$B/engine/ntfs-3g" ] || "$ROOT/scripts/build-ntfs3g.sh"
+# Universal (Apple Silicon + Intel) engine; rebuild if missing or single-arch.
+lipo "$B/engine/ntfs-3g" -verify_arch arm64 x86_64 2>/dev/null || "$ROOT/scripts/build-ntfs3g.sh"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
@@ -20,9 +21,8 @@ swiftc -O -whole-module-optimization \
 swiftc -O -whole-module-optimization \
   -target x86_64-apple-macos13.0 \
   -framework AppKit -framework DiskArbitration -framework ServiceManagement \
-  -o "$B/.bin-x86_64" "$ROOT"/app/*.swift 2>/dev/null && \
-  lipo -create "$B/.bin-arm64" "$B/.bin-x86_64" -output "$APP/Contents/MacOS/Ferrydisk" || \
-  cp "$B/.bin-arm64" "$APP/Contents/MacOS/Ferrydisk"
+  -o "$B/.bin-x86_64" "$ROOT"/app/*.swift
+lipo -create "$B/.bin-arm64" "$B/.bin-x86_64" -output "$APP/Contents/MacOS/Ferrydisk"
 rm -f "$B"/.bin-*
 
 cp "$B/engine/ntfs-3g" "$APP/Contents/MacOS/ntfs-3g"

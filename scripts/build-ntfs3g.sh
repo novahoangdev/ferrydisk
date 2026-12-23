@@ -45,28 +45,49 @@ if [ ! -d "$SRC/.git" ]; then
 fi
 git -C "$SRC" fetch -q origin "$NTFS3G_COMMIT" 2>/dev/null || true
 git -C "$SRC" -c advice.detachedHead=false checkout -q "$NTFS3G_COMMIT"
-B="$WORK/ntfs-3g-build"
-rm -rf "$B"; mkdir -p "$B"; git -C "$SRC" archive HEAD | tar -x -C "$B"; cd "$B"
-for p in "$ROOT"/patches/*.patch; do patch -s -p1 < "$p"; done
-# crypto is disabled; stub the libgcrypt autoconf macro so autogen works without libgcrypt
-mkdir -p m4
-echo 'AC_DEFUN([AM_PATH_LIBGCRYPT],[$3])' > m4/libgcrypt-stub.m4
 export PKG_CONFIG_PATH="$SDK/pkgconfig"
 # NLS is off; shadow any stray /usr/local/include/libintl.h (it renames setlocale)
 mkdir -p "$WORK/stub-include"
 echo '#include <locale.h>' > "$WORK/stub-include/libintl.h"
-export CPPFLAGS="-I$WORK/stub-include"
-export CFLAGS="-O2 -mmacosx-version-min=13.0"
-export LDFLAGS="-mmacosx-version-min=13.0"
-./autogen.sh >"$WORK/autogen.log" 2>&1 || { tail -20 "$WORK/autogen.log"; exit 1; }
-./configure --quiet --with-fuse=external --disable-shared --enable-static \
-  --disable-crypto --disable-nls --disable-mtab --disable-ldconfig \
-  --prefix="$WORK/prefix" >"$WORK/configure.log" 2>&1 || { tail -30 "$WORK/configure.log"; exit 1; }
-# the fuse-t fork hardcodes /usr/local paths in src/Makefile.am; point it at our static SDK
-make -j"$(sysctl -n hw.ncpu)" \
-  FUSE_CFLAGS="-I$SDK/include/fuse -D_FILE_OFFSET_BITS=64" \
-  FUSE_LIBS="$SDK/lib/libfuse-t.a -liconv -framework CoreFoundation -framework DiskArbitration" >"$WORK/make.log" 2>&1 || { grep -m20 -i error "$WORK/make.log"; exit 1; }
-cp src/ntfs-3g "$OUT/ntfs-3g"
-cp ntfsprogs/ntfsfix "$OUT/ntfsfix" 2>/dev/null || true
+
+# Build once per architecture (libfuse-t.a is universal), then merge with lipo.
+ARCHS="${ARCHS:-arm64 x86_64}"
+for ARCH in $ARCHS; do
+  echo "==> Building ntfs-3g for $ARCH"
+  B="$WORK/ntfs-3g-build-$ARCH"
+  rm -rf "$B"; mkdir -p "$B"; git -C "$SRC" archive HEAD | tar -x -C "$B"
+  (
+    cd "$B"
+    for p in "$ROOT"/patches/*.patch; do patch -s -p1 < "$p"; done
+    # crypto is disabled; stub the libgcrypt autoconf macro so autogen works without libgcrypt
+    mkdir -p m4
+    echo 'AC_DEFUN([AM_PATH_LIBGCRYPT],[$3])' > m4/libgcrypt-stub.m4
+    export CC="clang -arch $ARCH"
+    export CPPFLAGS="-I$WORK/stub-include"
+    export CFLAGS="-O2 -mmacosx-version-min=13.0"
+    export LDFLAGS="-mmacosx-version-min=13.0"
+    HOST="$ARCH-apple-darwin"; [ "$ARCH" = arm64 ] && HOST="aarch64-apple-darwin"
+    ./autogen.sh >"$WORK/autogen-$ARCH.log" 2>&1 || { tail -20 "$WORK/autogen-$ARCH.log"; exit 1; }
+    ./configure --quiet --host="$HOST" --with-fuse=external --disable-shared --enable-static \
+      --disable-crypto --disable-nls --disable-mtab --disable-ldconfig \
+      --prefix="$WORK/prefix" >"$WORK/configure-$ARCH.log" 2>&1 || { tail -30 "$WORK/configure-$ARCH.log"; exit 1; }
+    # the fuse-t fork hardcodes /usr/local paths in src/Makefile.am; point it at our static SDK
+    make -j"$(sysctl -n hw.ncpu)" \
+      FUSE_CFLAGS="-I$SDK/include/fuse -D_FILE_OFFSET_BITS=64" \
+      FUSE_LIBS="$SDK/lib/libfuse-t.a -liconv -framework CoreFoundation -framework DiskArbitration" \
+      >"$WORK/make-$ARCH.log" 2>&1 || { grep -m20 -i error "$WORK/make-$ARCH.log"; exit 1; }
+  )
+done
+
+# Merge the per-arch binaries into universal ones.
+rm -f "$OUT/ntfs-3g" "$OUT/ntfsfix"
+for BIN in src/ntfs-3g ntfsprogs/ntfsfix; do
+  PARTS=()
+  for ARCH in $ARCHS; do
+    F="$WORK/ntfs-3g-build-$ARCH/$BIN"
+    [ -f "$F" ] && PARTS+=("$F")
+  done
+  [ ${#PARTS[@]} -gt 0 ] && lipo -create "${PARTS[@]}" -output "$OUT/$(basename "$BIN")"
+done
 strip -x "$OUT"/* || true
-echo "==> Built:"; ls -la "$OUT"; otool -L "$OUT/ntfs-3g"
+echo "==> Built:"; ls -la "$OUT"; lipo -info "$OUT"/*; otool -L "$OUT/ntfs-3g"
